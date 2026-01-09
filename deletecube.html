@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D シルエットパズル</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Three.js CDN -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- OrbitControls CDNを追加 -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <style>
+        /* カスタムスタイル: Interフォントとレスポンシブなコンテナ */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #1f2937; /* Dark Gray background */
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 1rem;
+            min-height: 100vh;
+        }
+        #gameContainer {
+            background-color: #374151; /* Lighter dark gray for container */
+            border-radius: 12px;
+            box-shadow: 0 10px 15px rgba(0, 0, 0, 0.5);
+            padding: 1.5rem;
+            max-width: 900px;
+            width: 100%;
+            display: flex;
+            flex-direction: column;
+            gap: 1rem;
+        }
+        #canvasContainer {
+            width: 100%;
+            aspect-ratio: 16 / 9; /* 16:9 ratio for the 3D view */
+            position: relative;
+            background-color: #2c3340;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: inset 0 0 10px rgba(0, 0, 0, 0.5);
+        }
+        #silhouetteContainer {
+            display: grid;
+            /* gridTemplateColumnsはJSで動的に設定されます */
+            gap: 2px;
+            border: 2px solid #6b7280;
+            margin: 0 auto;
+            border-radius: 4px;
+        }
+        .silhouette-cell {
+            background-color: #374151;
+            width: 40px;
+            height: 40px;
+        }
+        .silhouette-cell.filled {
+            background-color: #fca5a5; /* Reddish for target */
+        }
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <h1 class="text-3xl font-bold text-white text-center mb-4">立体シルエット削除パズル</h1>
+    
+    <!-- パズル説明 -->
+    <div class="bg-blue-900/50 p-4 rounded-lg shadow-inner text-blue-100 text-sm">
+        <p class="font-semibold mb-2">遊び方:</p>
+        <ul class="list-disc list-inside space-y-1">
+            <li>画面上の立体（9ブロック）から、**2個だけ**のブロックを消してください。</li>
+            <li>ブロックを消した後、**真上（Y-X平面）または正面（X-Z平面）**から見たシルエットが、目標シルエットの**回転・反転パターン**のいずれかと一致すればクリアです。</li>
+            <li>ブロックはクリック（またはタップ）で削除できます。</li>
+            <li>**ドラッグ操作で視点を変更できます。**</li>
+        </ul>
+        <p class="mt-2 text-xs opacity-80">※目標シルエットは2x3ですが、比較のために3x2のサイズに回転・反転させて判定しています。（側面3x3は判定対象外）</p>
+    </div>
+
+    <!-- 3D表示エリア -->
+    <div id="canvasContainer"></div>
+    
+    <!-- UI/情報エリア -->
+    <div class="flex flex-col md:flex-row justify-between items-center bg-gray-700 p-4 rounded-lg">
+        <div class="text-white text-center mb-4 md:mb-0">
+            <h2 class="text-xl font-semibold mb-2">目標シルエット (2x3)</h2>
+            <div id="targetSilhouette" class="mx-auto"></div>
+        </div>
+        
+        <div id="infoPanel" class="text-center">
+            <p id="deletionCount" class="text-lg font-bold text-yellow-300">削除数: 0 / 2</p>
+            <div id="messageBox" class="text-2xl font-extrabold h-8 my-2 text-transparent transition duration-500 ease-in-out"></div>
+            <button id="resetButton" class="px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg transition duration-150 shadow-lg active:shadow-none">
+                リセット
+            </button>
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    // Three.js関連の変数
+    let scene, camera, renderer, raycaster, mouse;
+    let controls; 
+    let cubes = []; 
+    let isGameClear = false;
+    let deletions = 0;
+    
+    // --- パズル設定 ---
+    const MAX_DELETIONS = 2; // 削除する立方体の数
+    
+    // Y:縦, X:横, Z:高さ の順で定義 (Y=3, X=2, Z=3)
+    const INITIAL_SHAPE = [
+      [[1, 1, 1], [0, 1, 1]], // Y=0 (上段)
+      [[1, 1, 0], [0, 0, 0]], // Y=1 (中段)
+      [[1, 0, 0], [1, 0, 0]]  // Y=2 (下段)
+    ]; 
+    
+    // 目標シルエット (2x3)
+    const TARGET_SHAPE = [
+      [1, 1, 0], // R=0
+      [0, 1, 1]  // R=1
+    ];
+    // --- パズル設定ここまで ---
+
+    const BLOCK_SIZE = 1;
+    const GAP = 0.1;
+    const BLOCK_SPACING = BLOCK_SIZE + GAP;
+    const canvasContainer = document.getElementById('canvasContainer');
+
+    // 立体のサイズを計算
+    const INITIAL_SIZE_Y = INITIAL_SHAPE.length; // 3
+    const INITIAL_SIZE_X = INITIAL_SHAPE[0].length; // 2
+    const INITIAL_SIZE_Z = INITIAL_SHAPE[0][0].length; // 3
+
+    // シルエットの目標サイズ
+    const TARGET_SIZE_Y = TARGET_SHAPE.length; // 2
+    const TARGET_SIZE_X = TARGET_SHAPE[0].length; // 3
+
+    // DOM要素
+    const deletionCountEl = document.getElementById('deletionCount');
+    const messageBoxEl = document.getElementById('messageBox');
+    const resetButton = document.getElementById('resetButton');
+
+    // --- ユーティリティ関数 ---
+    
+    /**
+     * 行列を左右反転する (フリップX)
+     * @param {number[][]} matrix 
+     * @returns {number[][]} 左右反転された行列
+     */
+    function flipMatrixX(matrix) {
+        if (matrix.length === 0) return [];
+        // 各行を反転
+        return matrix.map(row => [...row].reverse());
+    }
+
+    /**
+     * 行列を上下反転する (フリップY)
+     * @param {number[][]} matrix 
+     * @returns {number[][]} 上下反転された行列
+     */
+    function flipMatrixY(matrix) {
+        if (matrix.length === 0) return [];
+        // 行の順序を反転
+        return [...matrix].reverse();
+    }
+    
+    /**
+     * 行列を90度反時計回りに回転する (rows x cols -> cols x rows)
+     * @param {number[][]} matrix 
+     * @returns {number[][]} 90度回転された行列
+     */
+    function rotate90(matrix) {
+        if (matrix.length === 0) return [];
+        const rows = matrix.length;
+        const cols = matrix[0].length;
+        // 新しい行列は cols x rows
+        const rotated = Array.from({ length: cols }, () => new Array(rows).fill(0));
+
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                // (r, c) -> (cols - 1 - c, r) のマッピング
+                rotated[cols - 1 - c][r] = matrix[r][c];
+            }
+        }
+        return rotated;
+    }
+
+    /**
+     * 目標シルエットの全ての回転・反転パターン (3x2) を計算する
+     * 目標(2x3)を90度回転させ、3x2のベースパターンとその反転パターンを生成
+     * @param {number[][]} target 目標シルエット (2x3)
+     * @returns {number[][][]} 3x2のパターン配列 (4種類)
+     */
+    function generateTargetPatterns(target) {
+        // T(2x3) -> T_90(3x2)
+        const T_90 = rotate90(target); 
+        
+        // T_90の4つのパターン (3x2 サイズ)
+        return [
+            T_90,                          // 90度回転 (3x2)
+            flipMatrixX(T_90),             // 90度後の左右反転 (3x2)
+            flipMatrixY(T_90),             // 90度後の上下反転 (3x2)
+            flipMatrixX(flipMatrixY(T_90)) // 90度後の180度回転 (3x2)
+        ];
+    }
+
+    /**
+     * 指定された平面に投影したときのシルエットを計算する
+     * @param {'YX'|'XZ'|'YZ'} plane 投影平面
+     * @returns {number[][]} シルエット配列
+     */
+    function calculateSilhouette(plane) {
+        let size1, size2; // サイズ (行, 列)
+        let index1, index2; // インデックス (行インデックス, 列インデックス)
+
+        // 立体のサイズに基づき、投影面のサイズを決定
+        switch (plane) {
+            case 'YX': // Y-X平面 (真上): 縦Y x 横X (3x2)
+                size1 = INITIAL_SIZE_Y; 
+                size2 = INITIAL_SIZE_X;
+                break;
+            case 'XZ': // X-Z平面 (正面): 縦Z x 横X (3x2)
+                size1 = INITIAL_SIZE_Z; 
+                size2 = INITIAL_SIZE_X;
+                break;
+            case 'YZ': // Y-Z平面 (側面): 縦Z x 横Y (3x3)
+                size1 = INITIAL_SIZE_Z; 
+                size2 = INITIAL_SIZE_Y;
+                break;
+            default:
+                throw new Error("Invalid plane specified.");
+        }
+
+        const silhouette = Array.from({ length: size1 }, () => new Array(size2).fill(0));
+        
+        cubes.forEach(cube => {
+            if (cube.visible) {
+                // 立方体生成時に設定したインデックスを取得 (Y:上->下, X:左->右, Z:手前->奥)
+                const initialY = cube.userData.initialY; 
+                const initialX = cube.userData.initialX; 
+                const initialZ = cube.userData.initialZ; 
+                
+                // 投影平面ごとのインデックス計算
+                switch (plane) {
+                    case 'YX': // 縦Y (上->下), 横X (左->右)
+                        index1 = initialY; 
+                        index2 = initialX; 
+                        break;
+                    case 'XZ': // 縦Z (下->上), 横X (左->右)
+                        // Z軸は奥(Z=2)から手前(Z=0)の順なので、下(0)から上(2)に反転
+                        index1 = (INITIAL_SIZE_Z - 1) - initialZ; 
+                        index2 = initialX; 
+                        break;
+                    case 'YZ': // 縦Z (下->上), 横Y (上->下)
+                        index1 = (INITIAL_SIZE_Z - 1) - initialZ; 
+                        index2 = initialY; 
+                        break;
+                }
+                
+                if (index1 >= 0 && index1 < size1 && index2 >= 0 && index2 < size2) {
+                    silhouette[index1][index2] = 1;
+                }
+            }
+        });
+
+        return silhouette;
+    }
+
+    /**
+     * 2つのシルエット配列が一致するか判定
+     * @param {number[][]} current 現在のシルエット
+     * @param {number[][]} target 目標のシルエット
+     * @returns {boolean} 一致していれば true
+     */
+    function checkMatrixEquality(current, target) {
+        if (!current || !target || current.length !== target.length || current[0].length !== target[0].length) {
+            return false;
+        }
+        for (let r = 0; r < target.length; r++) {
+            for (let c = 0; c < target[0].length; c++) {
+                if (current[r][c] !== target[r][c]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 立体の現在のシルエットと目標シルエットが一致するかを判定（複数方向）
+     * @returns {boolean} どこかの方向で一致していれば true
+     */
+    function checkClearCondition() {
+        // 目標シルエットの全ての 3x2 回転・反転パターンを生成
+        // 目標(2x3)を90度回転させることで、3x2の判定パターンを生成 (合計4パターン)
+        const targetPatterns_3x2 = generateTargetPatterns(TARGET_SHAPE);
+
+        // --- 1. Y-X平面 (真上/真下) 3x2 ---
+        // 真下から見てもシルエットは同じ
+        const silhouetteYX = calculateSilhouette('YX'); // 3x2
+        for (const pattern of targetPatterns_3x2) {
+            if (checkMatrixEquality(silhouetteYX, pattern)) {
+                return true;
+            }
+        }
+
+        // --- 2. X-Z平面 (正面/背面) 3x2 ---
+        // 背面から見てもシルエットは同じ
+        const silhouetteXZ = calculateSilhouette('XZ'); // 3x2
+        for (const pattern of targetPatterns_3x2) {
+            if (checkMatrixEquality(silhouetteXZ, pattern)) {
+                return true;
+            }
+        }
+        
+        // Y-Z平面 (側面) 3x3 は目標サイズ(2x3/3x2)と合わないため判定に含めない
+
+        return false;
+    }
+
+    /**
+     * Three.jsシーンの初期化
+     */
+    function initThree() {
+        // シーン
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x2c3340);
+
+        // カメラ (PerspectiveCamera)
+        camera = new THREE.PerspectiveCamera(75, canvasContainer.clientWidth / canvasContainer.clientHeight, 0.1, 1000);
+        camera.position.set(5, 5, 5); // カメラ位置を調整
+        
+        // レンダラー
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(canvasContainer.clientWidth, canvasContainer.clientHeight);
+        canvasContainer.appendChild(renderer.domElement);
+
+        // ライト
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 1);
+        directionalLight.position.set(5, 10, 7.5);
+        scene.add(directionalLight);
+        
+        // OrbitControlsの初期化
+        // 立体の中心を注視点とする
+        const targetX = (INITIAL_SIZE_X - 1) * BLOCK_SPACING / 2;
+        const targetY = (INITIAL_SIZE_Y - 1) * BLOCK_SPACING / 2;
+        const targetZ = (INITIAL_SIZE_Z - 1) * BLOCK_SPACING / 2;
+        const target = new THREE.Vector3(targetX, targetY, targetZ);
+        
+        camera.lookAt(target); 
+        controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.target.copy(target); 
+        controls.enableDamping = true; // 動きを滑らかにする
+        controls.dampingFactor = 0.05;
+        controls.maxDistance = 15; 
+        controls.minDistance = 2; 
+        controls.update(); 
+
+        // レイキャスターとマウス座標
+        raycaster = new THREE.Raycaster();
+        mouse = new THREE.Vector2();
+
+        // イベントリスナー
+        window.addEventListener('resize', onWindowResize, false);
+        renderer.domElement.addEventListener('click', onBlockClick, false);
+
+        // 立体の生成
+        createBlocks();
+
+        // アニメーションループ開始
+        animate();
+    }
+
+    /**
+     * 立方体メッシュの生成
+     */
+    function createBlocks() {
+        cubes.forEach(cube => scene.remove(cube));
+        cubes = [];
+
+        const geometry = new THREE.BoxGeometry(BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+        const material = new THREE.MeshStandardMaterial({ color: 0x4f46e5, metalness: 0.3, roughness: 0.5 }); 
+
+        // 立体の中心が(0,0,0)付近になるようにオフセット
+        const offsetX = (INITIAL_SIZE_X - 1) * BLOCK_SPACING / 2;
+        const offsetY = (INITIAL_SIZE_Y - 1) * BLOCK_SPACING / 2;
+        const offsetZ = (INITIAL_SIZE_Z - 1) * BLOCK_SPACING / 2;
+
+        // Y, X, Z の順でイテレーション
+        let count = 0;
+        for (let y = 0; y < INITIAL_SIZE_Y; y++) { 
+            for (let x = 0; x < INITIAL_SIZE_X; x++) { 
+                for (let z = 0; z < INITIAL_SIZE_Z; z++) { 
+                    if (INITIAL_SHAPE[y] && INITIAL_SHAPE[y][x] && INITIAL_SHAPE[y][x][z] === 1) {
+                        const cube = new THREE.Mesh(geometry, material.clone()); 
+                        
+                        // Y座標は配列のインデックスをThree.jsの座標系(下が負、上が正)に合わせる
+                        // Y=0(上段)はThree.jsで一番上になるように、Y軸方向を反転させて調整
+                        const threeY = (INITIAL_SIZE_Y - 1) - y; 
+
+                        cube.position.set(
+                            x * BLOCK_SPACING - offsetX,
+                            threeY * BLOCK_SPACING - offsetY,
+                            z * BLOCK_SPACING - offsetZ
+                        );
+
+                        // クリック時の識別用のメタデータを付与 (配列のインデックスを保存)
+                        cube.userData = { id: count++, initialY: y, initialX: x, initialZ: z };
+                        
+                        cubes.push(cube);
+                        scene.add(cube);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * リサイズ処理
+     */
+    function onWindowResize() {
+        camera.aspect = canvasContainer.clientWidth / canvasContainer.clientHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(canvasContainer.clientWidth, canvasContainer.clientHeight);
+    }
+
+    /**
+     * マウスのクリック処理
+     * @param {MouseEvent} event 
+     */
+    function onBlockClick(event) {
+        if (isGameClear) return;
+        
+        // マウス位置の正規化 (-1から+1)
+        const rect = renderer.domElement.getBoundingClientRect();
+        mouse.x = ( (event.clientX - rect.left) / rect.width ) * 2 - 1;
+        mouse.y = - ( (event.clientY - rect.top) / rect.height ) * 2 + 1;
+
+        raycaster.setFromCamera(mouse, camera);
+        const intersects = raycaster.intersectObjects(cubes.filter(c => c.visible));
+
+        if (intersects.length > 0) {
+            const clickedCube = intersects[0].object;
+
+            if (clickedCube.visible && deletions < MAX_DELETIONS) {
+                // ブロックを削除（非表示にする）
+                clickedCube.visible = false;
+                clickedCube.userData.isRemoved = true;
+                deletions++;
+                
+                // カウンター更新とクリア判定
+                updateState();
+            } else if (deletions >= MAX_DELETIONS) {
+                 // 削除上限メッセージ
+                 showMessage("もうブロックは消せません！", "text-red-400");
+            }
+        }
+    }
+
+    /**
+     * 状態（カウンター、クリア判定）を更新する
+     */
+    function updateState() {
+        deletionCountEl.textContent = `削除数: ${deletions} / ${MAX_DELETIONS}`;
+        
+        if (deletions === MAX_DELETIONS) {
+            if (checkClearCondition()) {
+                isGameClear = true;
+                showMessage("🎉 クリア！ 🎉", "text-green-400");
+            } else {
+                showMessage("形が違います...", "text-yellow-400");
+            }
+        } else {
+            showMessage("", "text-white");
+        }
+    }
+
+    /**
+     * メッセージボックスに表示
+     * @param {string} text 表示するテキスト
+     * @param {string} colorClass Tailwind CSSの文字色クラス
+     */
+    function showMessage(text, colorClass) {
+        // 一度クリアしてトランジションをリセット
+        messageBoxEl.className = 'text-2xl font-extrabold h-8 my-2 text-transparent transition duration-500 ease-in-out';
+        setTimeout(() => {
+            messageBoxEl.textContent = text;
+            messageBoxEl.classList.remove('text-transparent');
+            messageBoxEl.classList.add(colorClass);
+        }, 50);
+    }
+
+    /**
+     * リセット処理
+     */
+    function resetGame() {
+        cubes.forEach(cube => {
+            cube.visible = true;
+            cube.userData.isRemoved = false;
+        });
+        deletions = 0;
+        isGameClear = false;
+        updateState();
+        // カメラも初期位置に戻す
+        controls.reset();
+    }
+
+    /**
+     * アニメーションループ
+     */
+    function animate() {
+        requestAnimationFrame(animate);
+        controls.update();
+        renderer.render(scene, camera);
+    }
+
+    /**
+     * 目標シルエットのDOM生成
+     */
+    function setupTargetSilhouette() {
+        const targetContainer = document.getElementById('targetSilhouette');
+        targetContainer.innerHTML = '';
+        const grid = document.createElement('div');
+        grid.id = 'silhouetteContainer';
+
+        // CSSでグリッドのサイズと列数を動的に設定
+        grid.style.gridTemplateColumns = `repeat(${TARGET_SIZE_X}, 1fr)`;
+        grid.style.width = `${TARGET_SIZE_X * 40}px`; 
+        grid.style.height = `${TARGET_SIZE_Y * 40}px`;
+
+        for (let y = 0; y < TARGET_SHAPE.length; y++) {
+            for (let x = 0; x < TARGET_SHAPE[y].length; x++) {
+                const cell = document.createElement('div');
+                cell.className = 'silhouette-cell rounded-sm';
+                if (TARGET_SHAPE[y][x] === 1) {
+                    cell.classList.add('filled');
+                }
+                grid.appendChild(cell);
+            }
+        }
+        targetContainer.appendChild(grid);
+    }
+
+
+    // --- メイン処理 ---
+    window.onload = function() {
+        setupTargetSilhouette();
+        initThree();
+        resetButton.addEventListener('click', resetGame);
+        updateState(); // 初期表示の更新
+    };
+
+</script>
+
+</body>
+</html>
